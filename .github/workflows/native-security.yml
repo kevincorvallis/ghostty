@@ -53,3 +53,11 @@ jobs:
             -Ipkg/simdutf/vendor pkg/simdutf/vendor/simdutf.cpp \
             pkg/simdutf/security_test.cpp -o "$RUNNER_TEMP/simd-security"
           "$RUNNER_TEMP/simd-security"
+      - name: Check optional ICELAKE code on supported Linux CPUs
+        if: runner.os == 'Linux'
+        run: |
+          clang++ -std=c++17 -O1 -g -fsanitize=address,undefined \
+            -fno-sanitize-recover=all -DSIMDUTF_IMPLEMENTATION_ICELAKE=1 \
+            -Ipkg/simdutf/vendor pkg/simdutf/vendor/simdutf.cpp \
+            pkg/simdutf/security_test.cpp -o "$RUNNER_TEMP/simd-security-icelake"
+          "$RUNNER_TEMP/simd-security-icelake"

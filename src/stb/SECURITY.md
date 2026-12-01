@@ -14,4 +14,5 @@ Linux and macOS. It checks rejected inputs before allocation and compares
 The comparison uses the same compiler on each runner.
 
 The SIMD tests check UTF-16 and UTF-32 capacity for every implementation that
-the runner can execute. They do not enable Ghostty's disabled ICELAKE code.
+the runner can execute. The app still disables ICELAKE. A separate Linux test
+build enables it and runs its cases only when the CPU supports it.
