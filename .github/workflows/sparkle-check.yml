@@ -1,0 +1,33 @@
+name: Sparkle security check
+
+on:
+  push:
+    paths:
+      - macos/Ghostty.xcodeproj/**
+      - macos/Sources/Features/Update/**
+      - macos/Tests/Update/**
+      - .github/scripts/check-sparkle.py
+      - .github/workflows/sparkle-check.yml
+  pull_request:
+    paths:
+      - macos/Ghostty.xcodeproj/**
+      - macos/Sources/Features/Update/**
+      - macos/Tests/Update/**
+      - .github/scripts/check-sparkle.py
+      - .github/workflows/sparkle-check.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  updater:
+    if: github.repository == 'kevincorvallis/ghostty'
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Test the locked Sparkle framework
+        run: python3 .github/scripts/check-sparkle.py
