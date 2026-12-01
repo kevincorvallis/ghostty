@@ -1,0 +1,55 @@
+name: Native security checks
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - src/stb/**
+      - pkg/simdutf/**
+      - .github/workflows/native-security.yml
+  pull_request:
+    paths:
+      - src/stb/**
+      - pkg/simdutf/**
+      - .github/workflows/native-security.yml
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Check image sizes and resize output
+        run: |
+          clang -std=c99 -O1 -g -fsanitize=address,undefined,float-cast-overflow \
+            -fno-sanitize-recover=all src/stb/security_test.c -lm -o "$RUNNER_TEMP/stb-security"
+          "$RUNNER_TEMP/stb-security"
+          clang -std=c99 -Isrc/stb -c src/stb/stb.c -o "$RUNNER_TEMP/stb.o"
+      - name: Compare normal output with the original headers
+        run: |
+          git fetch --no-tags --depth=1 origin 8b59ee81f75bc4554359052d0fcf11b08926d516
+          mkdir "$RUNNER_TEMP/stb-baseline"
+          git show 8b59ee81f75bc4554359052d0fcf11b08926d516:src/stb/stb_image.h > "$RUNNER_TEMP/stb-baseline/stb_image.h"
+          git show 8b59ee81f75bc4554359052d0fcf11b08926d516:src/stb/stb_image_resize.h > "$RUNNER_TEMP/stb-baseline/stb_image_resize.h"
+          cp src/stb/security_test.c "$RUNNER_TEMP/stb-baseline/"
+          clang -std=c99 -O1 -DGHOSTTY_BASELINE_TEST "$RUNNER_TEMP/stb-baseline/security_test.c" \
+            -lm -o "$RUNNER_TEMP/stb-original"
+          "$RUNNER_TEMP/stb-original" --golden > "$RUNNER_TEMP/stb-original.txt"
+          "$RUNNER_TEMP/stb-security" --golden > "$RUNNER_TEMP/stb-patched.txt"
+          diff -u "$RUNNER_TEMP/stb-original.txt" "$RUNNER_TEMP/stb-patched.txt"
+      - name: Check SIMD output capacity
+        run: |
+          clang++ -std=c++17 -O1 -g -fsanitize=address,undefined \
+            -fno-sanitize-recover=all -DSIMDUTF_IMPLEMENTATION_ICELAKE=0 \
+            -Ipkg/simdutf/vendor pkg/simdutf/vendor/simdutf.cpp \
+            pkg/simdutf/security_test.cpp -o "$RUNNER_TEMP/simd-security"
+          "$RUNNER_TEMP/simd-security"

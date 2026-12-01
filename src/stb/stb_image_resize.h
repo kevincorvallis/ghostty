@@ -395,6 +395,9 @@ STBIRDEF int stbir_resize_region(  const void *input_pixels , int input_w , int 
 #include <string.h>
 
 #include <math.h>
+#include <limits.h>
+#include <float.h>
+#include <stddef.h>
 
 #ifndef STBIR_MALLOC
 #include <stdlib.h>
@@ -1257,11 +1260,11 @@ static void stbir__decode_scanline(stbir__info* stbir_info, int n)
     int type = stbir_info->type;
     int colorspace = stbir_info->colorspace;
     int input_w = stbir_info->input_w;
-    size_t input_stride_bytes = stbir_info->input_stride_bytes;
+    ptrdiff_t input_stride_bytes = stbir_info->input_stride_bytes;
     float* decode_buffer = stbir__get_decode_buffer(stbir_info);
     stbir_edge edge_horizontal = stbir_info->edge_horizontal;
     stbir_edge edge_vertical = stbir_info->edge_vertical;
-    size_t in_buffer_row_offset = stbir__edge_wrap(edge_vertical, n, stbir_info->input_h) * input_stride_bytes;
+    ptrdiff_t in_buffer_row_offset = stbir__edge_wrap(edge_vertical, n, stbir_info->input_h) * input_stride_bytes;
     const void* input_data = (char *) stbir_info->input_data + in_buffer_row_offset;
     int max_x = input_w + stbir_info->horizontal_filter_pixel_margin;
     int decode = STBIR__DECODE(type, colorspace);
@@ -1674,7 +1677,7 @@ static void stbir__decode_and_resample_downsample(stbir__info* stbir_info, int n
     // Decode the nth scanline from the source image into the decode buffer.
     stbir__decode_scanline(stbir_info, n);
 
-    memset(stbir_info->horizontal_buffer, 0, stbir_info->output_w * stbir_info->channels * sizeof(float));
+    memset(stbir_info->horizontal_buffer, 0, (size_t)stbir_info->output_w * stbir_info->channels * sizeof(float));
 
     // Now resample it into the horizontal buffer.
     if (stbir__use_width_upsampling(stbir_info))
@@ -2246,45 +2249,113 @@ static void stbir__choose_filter(stbir__info *info, stbir_filter h_filter, stbir
     info->vertical_filter = v_filter;
 }
 
+// Ghostty: reject sizes that cannot fit the library's signed buffer offsets.
+static int stbir__checked_add(int a, int b, int* result)
+{
+    if (a < 0 || b < 0 || a > INT_MAX - b)
+        return 0;
+    *result = a + b;
+    return 1;
+}
+
+static int stbir__checked_mul(int a, int b, int* result)
+{
+    if (a < 0 || b < 0 || (b != 0 && a > INT_MAX / b))
+        return 0;
+    *result = a * b;
+    return 1;
+}
+
+// Sample indices and reflected coordinates use int throughout this version.
+static int stbir__transform_axis_valid(int input_size, int output_size, stbir_filter filter, float scale, float shift)
+{
+    double radius, lower, upper;
+    const double limit = INT_MAX / 4;
+    if (!(scale > 0 && scale <= FLT_MAX) || !(shift >= -FLT_MAX && shift <= FLT_MAX))
+        return 0;
+    radius = stbir__filter_info_table[filter].support(stbir__use_upsampling(scale) ? 1 / scale : scale);
+    if (stbir__use_upsampling(scale))
+    {
+        lower = (0.5 - radius + shift) / scale;
+        upper = (output_size - 0.5 + radius + shift) / scale;
+    }
+    else
+    {
+        double input_radius = radius / scale;
+        double margin = floor(ceil(input_radius * 2) / 2);
+        lower = (-margin + 0.5 - input_radius) * scale - shift;
+        upper = (input_size + margin + 0.5 + input_radius) * scale - shift;
+    }
+    // Leave room for float rounding, coordinate differences, and edge reflection.
+    return lower >= -limit && lower <= limit && upper >= -limit && upper <= limit;
+}
+
 static stbir_uint32 stbir__calculate_memory(stbir__info *info)
 {
-    int pixel_margin = stbir__get_filter_pixel_margin(info->horizontal_filter, info->horizontal_scale);
-    int filter_height = stbir__get_filter_pixel_width(info->vertical_filter, info->vertical_scale);
+    int pixel_margin, filter_height, h_width, v_width, decode_pixels, samples, total = 0;
+    double h_filter_width, v_filter_width;
+    int* sizes[] = { &info->horizontal_contributors_size, &info->horizontal_coefficients_size,
+        &info->vertical_contributors_size, &info->vertical_coefficients_size,
+        &info->decode_buffer_size, &info->horizontal_buffer_size,
+        &info->ring_buffer_size, &info->encode_buffer_size };
+    unsigned int i;
 
-    info->horizontal_num_contributors = stbir__get_contributors(info->horizontal_scale, info->horizontal_filter, info->input_w, info->output_w);
-    info->vertical_num_contributors   = stbir__get_contributors(info->vertical_scale  , info->vertical_filter  , info->input_h, info->output_h);
+    if (info->input_w <= 0 || info->input_h <= 0 || info->output_w <= 0 || info->output_h <= 0 ||
+        info->channels <= 0 || info->channels > STBIR_MAX_CHANNELS ||
+        info->horizontal_filter <= 0 || info->horizontal_filter >= STBIR__ARRAY_SIZE(stbir__filter_info_table) ||
+        info->vertical_filter <= 0 || info->vertical_filter >= STBIR__ARRAY_SIZE(stbir__filter_info_table) ||
+        !(info->horizontal_scale > 0 && info->horizontal_scale <= FLT_MAX) ||
+        !(info->vertical_scale > 0 && info->vertical_scale <= FLT_MAX))
+        return 0;
 
-    // One extra entry because floating point precision problems sometimes cause an extra to be necessary.
-    info->ring_buffer_num_entries = filter_height + 1;
+    if (!stbir__transform_axis_valid(info->input_w, info->output_w, info->horizontal_filter, info->horizontal_scale, info->horizontal_shift) ||
+        !stbir__transform_axis_valid(info->input_h, info->output_h, info->vertical_filter, info->vertical_scale, info->vertical_shift))
+        return 0;
 
-    info->horizontal_contributors_size = info->horizontal_num_contributors * sizeof(stbir__contributors);
-    info->horizontal_coefficients_size = stbir__get_total_horizontal_coefficients(info) * sizeof(float);
-    info->vertical_contributors_size = info->vertical_num_contributors * sizeof(stbir__contributors);
-    info->vertical_coefficients_size = stbir__get_total_vertical_coefficients(info) * sizeof(float);
-    info->decode_buffer_size = (info->input_w + pixel_margin * 2) * info->channels * sizeof(float);
-    info->horizontal_buffer_size = info->output_w * info->channels * sizeof(float);
-    info->ring_buffer_size = info->output_w * info->channels * info->ring_buffer_num_entries * sizeof(float);
-    info->encode_buffer_size = info->output_w * info->channels * sizeof(float);
+    // Check the floating-point filter width before its conversion to int.
+    h_filter_width = stbir__use_width_upsampling(info)
+        ? ceil(stbir__filter_info_table[info->horizontal_filter].support(1 / info->horizontal_scale) * 2)
+        : ceil(stbir__filter_info_table[info->horizontal_filter].support(info->horizontal_scale) * 2 / info->horizontal_scale);
+    v_filter_width = stbir__use_height_upsampling(info)
+        ? ceil(stbir__filter_info_table[info->vertical_filter].support(1 / info->vertical_scale) * 2)
+        : ceil(stbir__filter_info_table[info->vertical_filter].support(info->vertical_scale) * 2 / info->vertical_scale);
+    if (!(h_filter_width >= 0 && h_filter_width <= INT_MAX - 1) ||
+        !(v_filter_width >= 0 && v_filter_width <= INT_MAX - 1))
+        return 0;
 
-    STBIR_ASSERT(info->horizontal_filter != 0);
-    STBIR_ASSERT(info->horizontal_filter < STBIR__ARRAY_SIZE(stbir__filter_info_table)); // this now happens too late
-    STBIR_ASSERT(info->vertical_filter != 0);
-    STBIR_ASSERT(info->vertical_filter < STBIR__ARRAY_SIZE(stbir__filter_info_table)); // this now happens too late
-
+    pixel_margin = (int)h_filter_width / 2;
+    filter_height = (int)v_filter_width;
+    h_width = stbir__get_coefficient_width(info->horizontal_filter, info->horizontal_scale);
+    v_width = stbir__get_coefficient_width(info->vertical_filter, info->vertical_scale);
+    if (!stbir__checked_add(info->input_w, pixel_margin * 2, &decode_pixels))
+        return 0;
+    info->horizontal_num_contributors = stbir__use_width_upsampling(info) ? info->output_w : decode_pixels;
     if (stbir__use_height_upsampling(info))
-        // The horizontal buffer is for when we're downsampling the height and we
-        // can't output the result of sampling the decode buffer directly into the
-        // ring buffers.
+        info->vertical_num_contributors = info->output_h;
+    else if (!stbir__checked_add(info->input_h, (filter_height / 2) * 2, &info->vertical_num_contributors))
+        return 0;
+    if (!stbir__checked_add(filter_height, 1, &info->ring_buffer_num_entries) ||
+        !stbir__checked_mul(info->horizontal_num_contributors, sizeof(stbir__contributors), &info->horizontal_contributors_size) ||
+        !stbir__checked_mul(info->vertical_num_contributors, sizeof(stbir__contributors), &info->vertical_contributors_size) ||
+        !stbir__checked_mul(info->horizontal_num_contributors, h_width, &samples) ||
+        !stbir__checked_mul(samples, sizeof(float), &info->horizontal_coefficients_size) ||
+        !stbir__checked_mul(info->vertical_num_contributors, v_width, &samples) ||
+        !stbir__checked_mul(samples, sizeof(float), &info->vertical_coefficients_size) ||
+        !stbir__checked_mul(decode_pixels, info->channels, &samples) ||
+        !stbir__checked_mul(samples, sizeof(float), &info->decode_buffer_size) ||
+        !stbir__checked_mul(info->output_w, info->channels, &samples) ||
+        !stbir__checked_mul(samples, sizeof(float), &info->horizontal_buffer_size) ||
+        !stbir__checked_mul(info->horizontal_buffer_size, info->ring_buffer_num_entries, &info->ring_buffer_size))
+        return 0;
+    info->encode_buffer_size = info->horizontal_buffer_size;
+    if (stbir__use_height_upsampling(info))
         info->horizontal_buffer_size = 0;
     else
-        // The encode buffer is to retain precision in the height upsampling method
-        // and isn't used when height downsampling.
         info->encode_buffer_size = 0;
-
-    return info->horizontal_contributors_size + info->horizontal_coefficients_size
-        + info->vertical_contributors_size + info->vertical_coefficients_size
-        + info->decode_buffer_size + info->horizontal_buffer_size
-        + info->ring_buffer_size + info->encode_buffer_size;
+    for (i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++)
+        if (!stbir__checked_add(total, *sizes[i], &total))
+            return 0;
+    return (stbir_uint32)total;
 }
 
 static int stbir__resize_allocated(stbir__info *info,
@@ -2344,7 +2415,7 @@ static int stbir__resize_allocated(stbir__info *info,
 
     STBIR_ASSERT(tempmem_size_in_bytes >= memory_required);
 
-    if (tempmem_size_in_bytes < memory_required)
+    if (!memory_required || tempmem_size_in_bytes < memory_required)
         return 0;
 
     memset(tempmem, 0, tempmem_size_in_bytes);
@@ -2369,7 +2440,7 @@ static int stbir__resize_allocated(stbir__info *info,
     info->horizontal_filter_pixel_margin = stbir__get_filter_pixel_margin(info->horizontal_filter, info->horizontal_scale);
     info->vertical_filter_pixel_margin   = stbir__get_filter_pixel_margin(info->vertical_filter  , info->vertical_scale  );
 
-    info->ring_buffer_length_bytes = info->output_w * info->channels * sizeof(float);
+    info->ring_buffer_length_bytes = (int)((size_t)info->output_w * info->channels * sizeof(float));
     info->decode_buffer_pixels = info->input_w + info->horizontal_filter_pixel_margin * 2;
 
 #define STBIR__NEXT_MEMPTR(current, newtype) (newtype*)(((unsigned char*)current) + current##_size)
@@ -2439,10 +2510,46 @@ static int stbir__resize_arbitrary(
     size_t memory_required;
     void* extra_memory;
 
+    int pixel_bytes, row_bytes, span;
+
+    if (input_w <= 0 || input_h <= 0 || output_w <= 0 || output_h <= 0 ||
+        channels <= 0 || channels > STBIR_MAX_CHANNELS ||
+        type < 0 || type >= STBIR__ARRAY_SIZE(stbir__type_size) ||
+        h_filter < 0 || h_filter >= STBIR__ARRAY_SIZE(stbir__filter_info_table) ||
+        v_filter < 0 || v_filter >= STBIR__ARRAY_SIZE(stbir__filter_info_table) ||
+        input_stride_in_bytes == INT_MIN || output_stride_in_bytes == INT_MIN)
+        return 0;
+    if (!stbir__checked_mul(channels, stbir__type_size[type], &pixel_bytes) ||
+        !stbir__checked_mul(input_w, pixel_bytes, &row_bytes))
+        return 0;
+    span = input_stride_in_bytes < 0 ? -input_stride_in_bytes : input_stride_in_bytes;
+    if (!span) span = row_bytes;
+    if (span < row_bytes || !stbir__checked_mul(span, input_h - 1, &span) ||
+        !stbir__checked_add(span, row_bytes, &span) ||
+        !stbir__checked_mul(output_w, pixel_bytes, &row_bytes))
+        return 0;
+    span = output_stride_in_bytes < 0 ? -output_stride_in_bytes : output_stride_in_bytes;
+    if (!span) span = row_bytes;
+    if (span < row_bytes || !stbir__checked_mul(span, output_h - 1, &span) ||
+        !stbir__checked_add(span, row_bytes, &span))
+        return 0;
+
+    if (!(s0 >= -FLT_MAX && s0 <= FLT_MAX) || !(s1 >= -FLT_MAX && s1 <= FLT_MAX) ||
+        !(t0 >= -FLT_MAX && t0 <= FLT_MAX) || !(t1 >= -FLT_MAX && t1 <= FLT_MAX) ||
+        !(s1 > s0) || !(t1 > t0))
+        return 0;
+    if (transform && (!(transform[0] > 0 && transform[0] <= FLT_MAX) ||
+        !(transform[1] > 0 && transform[1] <= FLT_MAX) ||
+        !(transform[2] >= -FLT_MAX && transform[2] <= FLT_MAX) ||
+        !(transform[3] >= -FLT_MAX && transform[3] <= FLT_MAX)))
+        return 0;
+
     stbir__setup(&info, input_w, input_h, output_w, output_h, channels);
     stbir__calculate_transform(&info, s0,t0,s1,t1,transform);
     stbir__choose_filter(&info, h_filter, v_filter);
     memory_required = stbir__calculate_memory(&info);
+    if (!memory_required)
+        return 0;
     extra_memory = STBIR_MALLOC(memory_required, alloc_context);
 
     if (!extra_memory)
